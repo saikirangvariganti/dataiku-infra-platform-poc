@@ -1,0 +1,151 @@
+---
+# Linux Baseline Role — Dataiku Infrastructure Platform POC
+# Enforces: OS patching, security hardening, service configuration, health checks
+
+- name: Update apt cache
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+  tags: [patching, baseline]
+
+- name: Install security updates
+  ansible.builtin.apt:
+    upgrade: dist
+    autoclean: true
+    autoremove: true
+  tags: [patching, security]
+
+- name: Install baseline packages
+  ansible.builtin.apt:
+    name:
+      - curl
+      - wget
+      - vim
+      - htop
+      - iotop
+      - netcat-openbsd
+      - nmap
+      - tcpdump
+      - strace
+      - lsof
+      - sysstat
+      - unzip
+      - jq
+      - python3
+      - python3-pip
+    state: present
+  tags: [baseline]
+
+- name: Configure sysctl for network tuning
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    state: present
+    sysctl_set: true
+    reload: true
+  loop:
+    - { key: "net.ipv4.tcp_keepalive_time", value: "300" }
+    - { key: "net.ipv4.tcp_keepalive_intvl", value: "30" }
+    - { key: "net.ipv4.tcp_keepalive_probes", value: "5" }
+    - { key: "vm.swappiness", value: "10" }
+    - { key: "net.core.somaxconn", value: "65535" }
+    - { key: "net.ipv4.ip_local_port_range", value: "1024 65535" }
+  tags: [tuning]
+
+- name: Disable root SSH login
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: '^PermitRootLogin'
+    line: 'PermitRootLogin no'
+    validate: '/usr/sbin/sshd -t -f %s'
+  notify: Restart sshd
+  tags: [security, hardening]
+
+- name: Disable password authentication
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: '^PasswordAuthentication'
+    line: 'PasswordAuthentication no'
+    validate: '/usr/sbin/sshd -t -f %s'
+  notify: Restart sshd
+  tags: [security, hardening]
+
+- name: Configure UFW firewall — deny all incoming
+  community.general.ufw:
+    state: enabled
+    policy: deny
+    direction: incoming
+  tags: [security, firewall]
+
+- name: Allow SSH inbound
+  community.general.ufw:
+    rule: allow
+    port: "22"
+    proto: tcp
+  tags: [security, firewall]
+
+- name: Allow application port inbound
+  community.general.ufw:
+    rule: allow
+    port: "{{ app_port | default('8080') }}"
+    proto: tcp
+  tags: [security, firewall]
+
+- name: Configure unattended-upgrades for automatic security patches
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/50unattended-upgrades
+    content: |
+      Unattended-Upgrade::Allowed-Origins {
+        "${distro_id}:${distro_codename}-security";
+      };
+      Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+      Unattended-Upgrade::Automatic-Reboot "false";
+      Unattended-Upgrade::Automatic-Reboot-Time "02:00";
+    mode: '0644'
+  tags: [patching, security]
+
+- name: Install node_exporter for Prometheus metrics
+  ansible.builtin.unarchive:
+    src: "https://github.com/prometheus/node_exporter/releases/download/v1.8.0/node_exporter-1.8.0.linux-amd64.tar.gz"
+    dest: /usr/local/bin/
+    remote_src: true
+    extra_opts: [--strip-components=1]
+    creates: /usr/local/bin/node_exporter
+  tags: [monitoring]
+
+- name: Create node_exporter systemd service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/node_exporter.service
+    content: |
+      [Unit]
+      Description=Prometheus Node Exporter
+      After=network.target
+
+      [Service]
+      User=nobody
+      ExecStart=/usr/local/bin/node_exporter \
+        --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|var/lib/docker/.+)($|/) \
+        --web.listen-address=:9100
+      Restart=on-failure
+      RestartSec=5s
+
+      [Install]
+      WantedBy=multi-user.target
+    mode: '0644'
+  notify: Reload systemd
+  tags: [monitoring]
+
+- name: Enable and start node_exporter
+  ansible.builtin.systemd:
+    name: node_exporter
+    enabled: true
+    state: started
+  tags: [monitoring]
+
+- name: Write operational runbook symlink
+  ansible.builtin.file:
+    src: /opt/runbooks
+    dest: /etc/runbooks
+    state: link
+  ignore_errors: true
+  tags: [runbooks]

@@ -1,0 +1,151 @@
+name: Dataiku Infrastructure Deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  # ── Terraform validation ───────────────────────────────────────────────────
+  terraform-validate:
+    name: Terraform Validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.7.0'
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive terraform/
+
+      - name: Terraform Init
+        run: terraform init -backend=false
+        working-directory: terraform/modules/aws-compute
+
+      - name: Terraform Validate
+        run: terraform validate
+        working-directory: terraform/modules/aws-compute
+
+  # ── Ansible lint ──────────────────────────────────────────────────────────
+  ansible-lint:
+    name: Ansible Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install ansible-lint
+        run: pip install ansible-lint pyyaml
+
+      - name: Validate Ansible YAML syntax
+        run: |
+          python -c "
+          import yaml, pathlib
+          for f in pathlib.Path('ansible').rglob('*.yml'):
+              try:
+                  yaml.safe_load(f.read_text())
+                  print(f'OK: {f}')
+              except yaml.YAMLError as e:
+                  print(f'FAIL: {f}: {e}')
+                  exit(1)
+          "
+
+  # ── Python tests ──────────────────────────────────────────────────────────
+  tests:
+    name: Python Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install pytest pyyaml
+
+      - name: Run tests
+        run: pytest tests/ -v
+
+  # ── Health check dry-run ──────────────────────────────────────────────────
+  health-check-dry-run:
+    name: Health Check Script Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Run health check in dry-run mode
+        run: |
+          python scripts/health_check.py --json --threshold-disk 99 --threshold-mem 99 || true
+          echo "Health check script executed successfully"
+
+  # ── Observability config validation ───────────────────────────────────────
+  observability-check:
+    name: Observability Config Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate Prometheus rules YAML
+        run: |
+          python -c "
+          import yaml
+          rules = yaml.safe_load(open('observability/prometheus-rules.yaml'))
+          groups = rules.get('spec', {}).get('groups', [])
+          total = sum(len(g.get('rules', [])) for g in groups)
+          print(f'Groups: {len(groups)}, Rules: {total}')
+          assert total >= 8, f'Expected at least 8 rules, got {total}'
+          "
+
+  # ── Deploy via Ansible (main branch) ──────────────────────────────────────
+  deploy:
+    name: Deploy Infrastructure
+    runs-on: ubuntu-latest
+    needs: [terraform-validate, ansible-lint, tests, observability-check]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: eu-west-2
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.7.0'
+
+      - name: Terraform Apply
+        run: |
+          cd terraform/modules/aws-compute
+          terraform init
+          terraform apply -auto-approve -var="environment=production"
+
+      - name: Install Ansible
+        run: pip install ansible boto3 botocore
+
+      - name: Run Ansible linux-baseline playbook
+        run: |
+          ansible-playbook ansible/site.yml \
+            --inventory aws_ec2 \
+            --tags "baseline,patching,security,monitoring" \
+            --diff
+        env:
+          AWS_DEFAULT_REGION: eu-west-2

@@ -1,0 +1,101 @@
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: dataiku-infra-rules
+  namespace: monitoring
+  labels:
+    app: kube-prometheus-stack
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: dataiku.linux
+      interval: 30s
+      rules:
+        # SLO: instance availability
+        - record: slo:dataiku_instance_availability:ratio_5m
+          expr: |
+            avg(up{job="node-exporter"})
+
+        - alert: DataikuInstanceDown
+          expr: up{job="node-exporter"} == 0
+          for: 2m
+          labels:
+            severity: critical
+            team: infrastructure
+          annotations:
+            summary: "Instance {{ $labels.instance }} is down"
+            description: "node_exporter has been unreachable for more than 2 minutes"
+
+        - alert: DataikuHighDiskUsage
+          expr: |
+            (node_filesystem_size_bytes{mountpoint="/"} - node_filesystem_avail_bytes{mountpoint="/"}) /
+            node_filesystem_size_bytes{mountpoint="/"} > 0.85
+          for: 5m
+          labels:
+            severity: warning
+            team: infrastructure
+          annotations:
+            summary: "Disk usage > 85% on {{ $labels.instance }}"
+            description: "Filesystem {{ $labels.mountpoint }} usage: {{ $value | humanizePercentage }}"
+
+        - alert: DataikuCriticalDiskUsage
+          expr: |
+            (node_filesystem_size_bytes{mountpoint="/"} - node_filesystem_avail_bytes{mountpoint="/"}) /
+            node_filesystem_size_bytes{mountpoint="/"} > 0.95
+          for: 2m
+          labels:
+            severity: critical
+            team: infrastructure
+          annotations:
+            summary: "CRITICAL: Disk usage > 95% on {{ $labels.instance }}"
+
+        - alert: DataikuHighMemoryUsage
+          expr: |
+            (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) > 0.90
+          for: 5m
+          labels:
+            severity: warning
+            team: infrastructure
+          annotations:
+            summary: "Memory usage > 90% on {{ $labels.instance }}"
+            description: "Available: {{ $value | humanize }}"
+
+        - alert: DataikuHighCPULoad
+          expr: |
+            100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 85
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "CPU load > 85% on {{ $labels.instance }} for 10 minutes"
+
+        - alert: DataikuSystemReboot
+          expr: |
+            node_boot_time_seconds > (time() - 600)
+          labels:
+            severity: info
+            team: infrastructure
+          annotations:
+            summary: "System rebooted: {{ $labels.instance }}"
+
+    - name: dataiku.network
+      interval: 60s
+      rules:
+        - alert: DataikuHighNetworkErrors
+          expr: |
+            rate(node_network_receive_errs_total[5m]) > 10
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "High network receive errors on {{ $labels.instance }}"
+
+        - alert: DataikuNetworkSaturation
+          expr: |
+            rate(node_network_transmit_bytes_total{device!="lo"}[5m]) > 100000000
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Network transmit > 100MB/s on {{ $labels.instance }}/{{ $labels.device }}"
